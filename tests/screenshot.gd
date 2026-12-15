@@ -22,36 +22,23 @@ func _shot(n: String) -> void:
 func _process(_delta: float) -> bool:
 	frames += 1
 	match frames:
-		3: _shot("v1_title")
+		3: _shot("w1_title")
 		4:
 			g.state = "walking"
-			for x in range(4, 31):
-				_walk_to(Vector2i(x, 28))
-				if x % 5 == 0:
-					g.facing = Vector2i(1, 0)
-					g._place("arrow")
-			for x in range(31, 39):
-				_walk_to(Vector2i(x, 28))
-			g.facing = Vector2i(1, 0)
-			g._place("arrow")
-			_walk_to(Vector2i(40, 28))
-		8: _shot("v2_lit")
-		9:
-			# lamp out, the Listener three tiles away in the dark
+			# in the Hollow, lamp out, standing beside a pit at (37, 9)
+			for x in range(30, 39):
+				_walk_to(Vector2i(x, 8))
 			g.lamp_on = false
-			g.lis_pos = g._center(Vector2i(43, 28))
-			for k in 40:
+			for k in 60:
 				g._effects(0.05)
-		13: _shot("v3_dark")
-		14:
-			g.reading = Vector2i(48, 41)
-			g.notes_read[Vector2i(48, 41)] = true
-			g.state = "reading"
-		17: _shot("v4_note")
-		18:
-			g.state = "walking"
-			g.force_map = true
-		21:
-			_shot("v5_map")
+			g.lis_pos = g._center(Vector2i(60, 40))
+		8: _shot("w2_draft")
+		9:
+			# lamp lit at the Four Ways, the Listener waiting just past the light
+			g.lamp_on = true
+			_walk_to(Vector2i(40, 28))
+			g.lis_pos = g._center(Vector2i(47, 28))
+		13:
+			_shot("w3_stalk")
 			return true
 	return false

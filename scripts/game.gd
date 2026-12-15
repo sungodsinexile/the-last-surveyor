@@ -17,7 +17,6 @@ const SPEED := 3.3 * T
 const FLASKS := 4
 const FLASK_TIME := 12.0
 const DEAD_AIR_BURN := 4.0
-const SURVEYORS := 5
 const WORMS := 15
 const MAX_RADIUS := 5.5
 const MIN_RADIUS := 2.0
@@ -29,6 +28,8 @@ const LAIR := Vector2i(83, 14)
 const L_WANDER := 1.5 * T
 const L_HUNT := 2.6 * T             # slower than you: you can outrun it on a path you know
 const L_HEAR := 14                  # path steps within which it hears you in the dark
+const L_STALK := 24                 # steps within which it follows you, waiting past the edge of your light
+const L_SCARED := 6.0               # seconds it stays away after you light the lamp in its face
 
 const C_FLOOR := Color(0.42, 0.37, 0.31)
 const C_WALL := Color(0.16, 0.14, 0.13)
@@ -69,7 +70,7 @@ var worms := WORMS
 var surveyor := 1
 var lost := 0
 var deepest := 0
-var state := "title"               # title, walking, reading, falling, dead, won, over
+var state := "title"               # title, walking, reading, falling, dead, won
 var state_t := 0.0
 var reading := Vector2i(-1, -1)
 var death_msg := ""
@@ -89,6 +90,11 @@ var _keys_was: Dictionary = {}
 var _beat_t := 0.0
 var _was_home := true
 var force_map := false
+var _draft_t := 0.0
+var lis_scared := 0.0
+var lis_stalk_t := 0.0             # how long it has been watching you
+var lis_bored := 0.0               # while above zero it has lost interest and roams elsewhere
+var hum: AudioStreamPlayer2D
 
 # the Listener's state
 var lis_pos := Vector2.ZERO
@@ -229,6 +235,9 @@ func _new_surveyor() -> void:
 	lis_pos = _center(LAIR)
 	lis_path = []
 	lis_mode = "wander"
+	lis_scared = 0.0
+	lis_stalk_t = 0.0
+	lis_bored = 0.0
 	if camera != null:
 		camera.position = player
 		camera.reset_smoothing()
@@ -278,13 +287,10 @@ func _process(delta: float) -> void:
 				_die(death_msg)
 		"dead":
 			if space:
-				if lost >= SURVEYORS:
-					state = "over"
-				else:
-					surveyor += 1
-					_new_surveyor()
-					state = "walking"
-		"won", "over":
+				surveyor += 1
+				_new_surveyor()
+				state = "walking"
+		"won":
 			if space:
 				marks = {}
 				named = {}
@@ -317,6 +323,10 @@ func _toggle_lamp() -> void:
 	_play("lamp_on" if lamp_on else "lamp_off")
 	if lamp_on:
 		_burst(player, C_LIGHT, 10)
+		# light flared in its face: it bolts and keeps away for a while
+		if lis_pos.distance_to(player) / T < light_radius() + 5.0:
+			lis_scared = L_SCARED
+			_play("shriek")
 
 
 func _walk(delta: float) -> void:
@@ -378,11 +388,25 @@ func _walk(delta: float) -> void:
 			room_flash = r["name"]
 			room_flash_t = 2.5
 			_play("room")
+	# in the dark, a drop nearby breathes cold air: a faint shimmer and a thin whistle
+	if not lamp_on and _draft_near(c):
+		_draft_t -= delta
+		if _draft_t <= 0.0:
+			_draft_t = 1.1
+			_play("draft")
 	if lamp_on and oil < FLASK_TIME:
 		_beat_t -= delta
 		if _beat_t <= 0.0:
 			_beat_t = 0.45 + oil / FLASK_TIME * 0.6
 			_play("beat")
+
+
+func _draft_near(c: Vector2i) -> bool:
+	for d in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1), Vector2i(1, 1), Vector2i(-1, 1), Vector2i(1, -1), Vector2i(-1, -1)]:
+		var t := _tile(c + d)
+		if t == "P" or t == "N":
+			return true
+	return false
 
 
 func _fall(how: String) -> void:
@@ -532,41 +556,67 @@ func _path_to(from: Vector2i, to: Vector2i, avoid_light: bool) -> Array:
 func _listener(delta: float) -> void:
 	var lc := _cell(lis_pos)
 	var pc := _cell(player)
+	lis_scared = maxf(0.0, lis_scared - delta)
+	lis_bored = maxf(0.0, lis_bored - delta)
+	if lis_mode == "stalk":
+		lis_stalk_t += delta
+		if lis_stalk_t > 20.0:
+			lis_stalk_t = 0.0
+			lis_bored = randf_range(40.0, 70.0)   # it loses interest, for now
+			lis_path = []
 	lis_think -= delta
 	if lis_think <= 0.0:
 		lis_think = 0.35
 		var from_player := _steps_from(pc, 40, false)
 		lis_dist = from_player.get(lc, 999)
 		var r := light_radius()
-		if lamp_on and Vector2(lc - pc).length() <= r + 1.5:
+		if (lamp_on and Vector2(lc - pc).length() <= r + 1.5) or lis_scared > 0.0:
 			# light hurts it: back away to wherever is farthest from you nearby
 			lis_mode = "flee"
 			var best := lc
 			for d in [Vector2i(1, 0), Vector2i(-1, 0), Vector2i(0, 1), Vector2i(0, -1)]:
 				var n: Vector2i = lc + d
 				var t := _tile(n)
-				if t != "#" and t != "P" and from_player.get(n, 999) > from_player.get(best, 999):
+				if t != "#" and t != "P" and not _in_breach_room(n) and from_player.get(n, 999) > from_player.get(best, 999):
 					best = n
 			lis_path = [lc, best]
 		elif not lamp_on and lis_dist <= L_HEAR:
 			lis_mode = "hunt"
 			lis_path = _path_to(lc, pc, false)
+		elif lamp_on and lis_dist <= L_STALK and lis_bored <= 0.0:
+			# follow, waiting just past the edge of the light
+			lis_mode = "stalk"
+			var best = null
+			var best_steps := 999
+			for cell in from_player:
+				var e := Vector2(cell - pc).length()
+				if e > r + 1.2 and e < r + 2.6 and from_player[cell] < best_steps:
+					best_steps = from_player[cell]
+					best = cell
+			if best != null and best != lc:
+				lis_path = _path_to(lc, best, true)
+			elif best == lc:
+				lis_path = []
 		else:
 			if lis_mode != "wander" or lis_path.size() <= 1:
 				lis_mode = "wander"
+				# drift toward wherever you are: one of the three rooms nearest you
 				var options: Array = []
 				for room in rooms.slice(2):
 					options.append(room["rect"].get_center())
-				var target: Vector2i = options[randi() % options.size()]
+				options.sort_custom(func(x, y): return Vector2(x - pc).length() < Vector2(y - pc).length())
+				var target: Vector2i = options[randi() % mini(3, options.size())]
+				if lis_bored > 0.0:
+					target = options[options.size() - 1 - randi() % mini(5, options.size())]   # bored: somewhere far from you
 				lis_path = _path_to(lc, target, true)
-	# move along the path
 	if lis_path.size() > 1:
 		var next := _center(lis_path[1])
-		var speed := L_HUNT if lis_mode != "wander" else L_WANDER
+		var speed := L_WANDER if lis_mode == "wander" else L_HUNT
+		if lis_mode == "flee" and lis_scared > 0.0:
+			speed = L_HUNT * 1.3
 		lis_pos = lis_pos.move_toward(next, speed * delta)
 		if lis_pos.distance_to(next) < 1.0:
 			lis_path.pop_front()
-			# never step into the light
 			if lamp_on and lis_path.size() > 1 and Vector2(Vector2i(lis_path[1]) - pc).length() <= light_radius():
 				lis_path = []
 	if not lamp_on and lis_pos.distance_to(player) < T * 0.6:
@@ -670,16 +720,25 @@ func _draw() -> void:
 				if marks.has(c + d):
 					worm = maxf(worm, 0.30 if d == Vector2i.ZERO else 0.12)
 			var bright := maxf(maxf(lit, b * 0.18), worm)
+			var near_drop: bool = lit <= 0.0 and (grid[y][x] == "P" or grid[y][x] == "N") and state == "walking" and Vector2(c - pc).length() < 1.6
+			if near_drop:
+				bright = maxf(bright, 0.22)
 			if bright <= 0.0:
 				continue
 			var rect := Rect2(Vector2(x, y) * T, Vector2(T, T))
 			var t: String = grid[y][x]
+			var draft := near_drop   # in the dark you can't see a drop, but you can feel the draft beside it
 			if lit <= 0.0 and (t == "P" or t == "N"):
-				t = "."   # in the dark, pits and bridges look like any other floor
+				t = "."
 			var col := _tile_color(t, x, y)
 			if worm > lit:
 				col = col.lerp(C_WORM * 0.6, 0.25)
 			draw_rect(rect, col * Color(bright, bright, bright) + Color(0.08, 0.05, 0.0, 0) * lit)
+			if draft:
+				var w := 0.5 + 0.5 * sin(Time.get_ticks_msec() * 0.006 + x * 1.7 + y)
+				for k in 3:
+					var yy := rect.position.y + 8 + k * 8 + 2 * w
+					draw_line(Vector2(rect.position.x + 5, yy), Vector2(rect.end.x - 5, yy - 2), Color(0.6, 0.75, 0.95, 0.25 + 0.2 * w), 1.5)
 			if lit > 0.0:
 				match grid[y][x]:
 					"O":
@@ -773,7 +832,7 @@ func _draw_mark(p: Vector2, m: Dictionary, a: float, scale: float, on: CanvasIte
 func draw_hud(c: Control) -> void:
 	var sz := c.size
 	if state == "title":
-		_card(c, "The Last Surveyor", "The Undercroft lies beneath the Commons. Nobody who mapped it came back.\n\nYour lamp burns oil only while it is lit. Press Space to put it out and walk in the dark. In the dark you see only your glow-worm marks. Pits and bridges are invisible, and the Listener comes closer. Light drives it back.\n\nLay glow-worms with the number keys: 1 arrow, 2 danger, 3 oil, 4 dead end. Hold M for your map.\n\nYou have five surveyors. Their marks remain for whoever comes next. Find the Sounding Floor.\n\nPress Space.")
+		_card(c, "The Last Surveyor", "The Undercroft lies beneath the Commons. Nobody who mapped it came back.\n\nWASD or the arrow keys to walk.\nSpace lights your lamp or puts it out. It burns oil while it's lit.\n1, 2, 3 and 4 lay a glow-worm at your feet: an arrow, a warning, oil, a dead end. Glow-worms shine in the dark.\nHold M to see your marks.\n\nPress Space to go down.")
 		return
 	c.draw_string(font, Vector2(30, 40), "Lamp oil", HORIZONTAL_ALIGNMENT_LEFT, -1, 18, C_INK)
 	for k in maxi(FLASKS, ceili(oil / FLASK_TIME)):
@@ -784,7 +843,7 @@ func draw_hud(c: Control) -> void:
 	c.draw_string(font, Vector2(30, 76), "Lamp: %s" % ("LIT" if lamp_on else "OUT"), HORIZONTAL_ALIGNMENT_LEFT, -1, 16,
 			C_LIGHT if lamp_on else Color(C_INK, 0.6))
 	c.draw_string(font, Vector2(30, 100), "Glow-worms: %d" % worms, HORIZONTAL_ALIGNMENT_LEFT, -1, 16, C_WORM)
-	c.draw_string(font, Vector2(30, 124), "Surveyor %d of %d" % [mini(surveyor, SURVEYORS), SURVEYORS], HORIZONTAL_ALIGNMENT_LEFT, -1, 16, C_INK)
+	c.draw_string(font, Vector2(30, 124), "Surveyor %d" % surveyor, HORIZONTAL_ALIGNMENT_LEFT, -1, 16, C_INK)
 	c.draw_string(font, Vector2(30, 148), "Notes found: %d of %d" % [notes_read.size(), NOTES.size()], HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Color(C_INK, 0.7))
 	c.draw_string(font, Vector2(30, sz.y - 24),
 			"WASD walk   Space lamp   1 arrow   2 danger   3 oil   4 dead end   (again to take back)   hold M for your map",
@@ -800,14 +859,9 @@ func draw_hud(c: Control) -> void:
 			var n: Array = NOTES[reading]
 			_card(c, "A note, signed " + n[0], n[1] + "\n\nPress Space.")
 		"dead":
-			var left := SURVEYORS - lost
-			var body := msg + "\n\nTheir glow-worms still shine where they were laid."
-			body += ("\n\n%d surveyor%s left. Press Space to send the next." % [left, "" if left == 1 else "s"]) if left > 0 else "\n\nNo one is left to send. Press Space."
-			_card(c, "Lost", body)
+			_card(c, "Lost", msg + "\n\nTheir glow-worms still shine where they were laid.\n\nPress Space to send the next surveyor.")
 		"won":
-			_card(c, "The Sounding Floor", "The floor hums under your boots. Far below, something vast breathes in time with it.\n\nAs long as the floor sings, the Listener sleeps.\n\nSurveyor %d lays the last glow-worm here. %d surveyor%s were lost along the way, and you found %d of %d notes.\n\nPress Space to begin a new survey." % [surveyor, lost, "" if lost == 1 else "s", notes_read.size(), NOTES.size()])
-		"over":
-			_card(c, "The survey is abandoned", "Five surveyors went down, and none reached the Sounding Floor.\n\nPress Space to begin again, with a clean floor.")
+			_card(c, "The Sounding Floor", "The floor hums under your boots. Far below, something vast breathes in time with it.\n\nAs long as the floor sings, the Listener sleeps.\n\nSurveyor %d lays the last glow-worm here. %d went before and did not come back. You found %d of %d notes.\n\nPress Space to begin a new survey." % [surveyor, lost, notes_read.size(), NOTES.size()])
 
 
 func _draw_map(c: Control) -> void:
@@ -855,6 +909,8 @@ func _make_sounds() -> void:
 	snd["lamp_on"] = _tone([300.0, 450.0], 0.15, 0.2)
 	snd["lamp_off"] = _tone([450.0, 300.0], 0.15, 0.2)
 	snd["empty"] = _tone([180.0], 0.12, 0.25)
+	snd["draft"] = _tone([1900.0, 1750.0], 0.7, 0.035)
+	snd["shriek"] = _tone([620.0, 410.0, 260.0], 0.5, 0.15)
 	for k in 8:
 		var p := AudioStreamPlayer.new()
 		add_child(p)
@@ -887,6 +943,30 @@ func _make_sounds() -> void:
 	add_child(breath)
 	if is_inside_tree():
 		breath.play()
+	# the Sounding Floor: a low hum placed in the world, so it pans and grows as you near it
+	var hn := int(rate * 8.0)
+	var hd := PackedByteArray()
+	hd.resize(hn * 2)
+	for i in hn:
+		var t := float(i) / rate
+		var swell := 0.75 + 0.25 * sin(TAU * t / 8.0)
+		var v := (sin(TAU * 55.0 * t) + 0.6 * sin(TAU * 82.5 * t) + 0.3 * sin(TAU * 110.25 * t)) * swell * 0.22
+		hd.encode_s16(i * 2, int(clampf(v, -1.0, 1.0) * 32000))
+	var hw := AudioStreamWAV.new()
+	hw.format = AudioStreamWAV.FORMAT_16_BITS
+	hw.mix_rate = rate
+	hw.data = hd
+	hw.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	hw.loop_end = hn
+	hum = AudioStreamPlayer2D.new()
+	hum.stream = hw
+	hum.position = _center(GOAL)
+	hum.max_distance = 60.0 * T
+	hum.attenuation = 1.6
+	hum.volume_db = 2.0
+	add_child(hum)
+	if is_inside_tree():
+		hum.play()
 
 
 ## A soft bell: each frequency in turn, decaying, with the phase carried across pitch changes
