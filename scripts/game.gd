@@ -874,7 +874,7 @@ func _make_sounds() -> void:
 		lp += (rng.randf_range(-1.0, 1.0) - lp) * 0.03      # two passes of low-pass filtering turn noise
 		lp2 += (lp - lp2) * 0.03                            # into a low, dark breath instead of a hiss
 		var cycle := 0.5 - 0.5 * cos(TAU * t / length)       # one breath per loop, silent at the seam
-		data.encode_s16(i * 2, int(clampf(lp2 * 9.0 * cycle, -1.0, 1.0) * 32000))
+		data.encode_s16(i * 2, int(clampf(lp2 * 5.0 * cycle, -1.0, 1.0) * 32000))
 	var w := AudioStreamWAV.new()
 	w.format = AudioStreamWAV.FORMAT_16_BITS
 	w.mix_rate = rate
