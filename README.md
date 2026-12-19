@@ -1,5 +1,7 @@
 # The Last Surveyor
 
+Part of an experiment asking Claude Opus 5.5 which games *it* would like to design, this is one of 3 prototypes fully designed by Claude, including 'Lamplighter' and 'Here-Be'.
+
 Walk the dark Undercroft with a lamp that is also your clock. There is no map but the chalk marks you leave.
 When a surveyor is lost, their marks remain for the next. Find the Sounding Floor.
 Design and code: Claude. Playtesting: the user. Godot 4.7.
